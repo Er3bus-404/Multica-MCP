@@ -1,0 +1,192 @@
+name: Matrix Qualification
+# Manual, isolated qualification. It never targets production.
+on:
+  workflow_dispatch:
+    inputs:
+      fixtures_json:
+        description: "JSON fixture IDs (project_id, issue_id, child_issue_id, duplicate_issue_id, second_*, agent_id, skill_id, workflow_id, squad_id; optional numeric issue_count for pagination completeness)"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: matrix-qualification-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trusted ref only
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/dev) ;;
+            *) echo "::error::MATRIX_BLOCKED only main or dev branches may run"; exit 1 ;;
+          esac
+  preflight:
+    needs: guard
+    runs-on: ubuntu-latest
+    environment: live-qualification
+    steps:
+      - env:
+          GATEWAY_URL: ${{ secrets.GATEWAY_URL }}
+          MCP_ACCESS_TOKEN: ${{ secrets.MCP_ACCESS_TOKEN }}
+        run: |
+          if [ -z "$GATEWAY_URL" ] || [ -z "$MCP_ACCESS_TOKEN" ]; then
+            echo "::error::MATRIX_BLOCKED missing GATEWAY_URL or MCP_ACCESS_TOKEN"
+            exit 1
+          fi
+          if ! [[ "$GATEWAY_URL" =~ ^https://multica-mcp-qualification\.r7a\.workers\.dev/?$ ]]; then
+            echo "::error::MATRIX_BLOCKED GATEWAY_URL must be https://multica-mcp-qualification.r7a.workers.dev"
+            exit 1
+          fi
+  controlled:
+    needs: guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --no-audit --no-fund
+      - run: npm run test:controlled
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: controlled-negative
+          path: controlled-negative.json
+          if-no-files-found: error
+          overwrite: true
+  expired:
+    needs: preflight
+    runs-on: ubuntu-latest
+    # Product TTL is 900 s; wait + grace + bounded request timeouts stay well under 30 min.
+    timeout-minutes: 30
+    environment: live-qualification
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --no-audit --no-fund
+      - env:
+          QUALIFICATION_BASE_URL: ${{ secrets.GATEWAY_URL }}
+          QUALIFICATION_TOKEN: ${{ secrets.MCP_ACCESS_TOKEN }}
+          QUALIFICATION_FIXTURES: ${{ inputs.fixtures_json }}
+          QUALIFICATION_EXPIRED_OUTPUT: expired-reference.json
+          QUALIFICATION_MAX_WAIT_MS: "960000"
+        run: npm run test:expired
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: expired-reference
+          path: expired-reference.json
+          if-no-files-found: error
+          overwrite: true
+  qualify:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: live-qualification
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --no-audit --no-fund
+      - name: Positive matrix
+        id: matrix
+        continue-on-error: true
+        env:
+          QUALIFICATION_BASE_URL: ${{ secrets.GATEWAY_URL }}
+          QUALIFICATION_TOKEN: ${{ secrets.MCP_ACCESS_TOKEN }}
+          QUALIFICATION_FIXTURES: ${{ inputs.fixtures_json }}
+          QUALIFICATION_OUTPUT: qualification-results.json
+          QUALIFICATION_MAX_RUNTIME_MS: "900000"
+        run: npm run test:matrix
+      - name: Controlled negative
+        id: negative
+        continue-on-error: true
+        env:
+          QUALIFICATION_BASE_URL: ${{ secrets.GATEWAY_URL }}
+          QUALIFICATION_TOKEN: ${{ secrets.MCP_ACCESS_TOKEN }}
+          QUALIFICATION_FIXTURES: ${{ inputs.fixtures_json }}
+          QUALIFICATION_NEGATIVE_OUTPUT: qualification-negative.json
+        run: npm run test:negative
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qualification-evidence
+          path: |
+            qualification-results.json
+            qualification-negative.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Propagate result
+        if: steps.matrix.outcome != 'success' || steps.negative.outcome != 'success'
+        run: exit 1
+  aggregate:
+    # Single qualification verdict: every required job and every evidence artifact.
+    # The job always produces an aggregate record, even for failed or skipped jobs,
+    # and propagates a nonzero verdict afterwards.
+    needs: [guard, preflight, controlled, expired, qualify]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record required job results
+        id: gate
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" > "$RUNNER_TEMP/needs.json"
+          if echo "$RESULTS" | jq -e 'to_entries | length == 5 and all(.value.result == "success")' > /dev/null; then
+            echo "incomplete=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::QUALIFICATION_INCOMPLETE $(echo "$RESULTS" | jq -c 'map_values(.result)')"
+            echo "incomplete=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: evidence
+      # Partial re-runs are rejected: artifacts from an earlier attempt carry the
+      # previous run_attempt, so re-run the entire workflow for one consistent record.
+      - name: Validate evidence
+        id: validate
+        continue-on-error: true
+        env:
+          QUALIFICATION_EXPECTED_SHA: ${{ github.sha }}
+          QUALIFICATION_EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}
+          QUALIFICATION_AGGREGATE_OUTPUT: evidence/qualification-aggregate.json
+          QUALIFICATION_JOB_RESULTS: ${{ toJSON(needs) }}
+        run: node scripts/qualify-aggregate.mjs evidence
+      - name: Ensure aggregate record
+        if: always()
+        env:
+          QUALIFICATION_EXPECTED_SHA: ${{ github.sha }}
+          QUALIFICATION_EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}
+          QUALIFICATION_AGGREGATE_OUTPUT: evidence/qualification-aggregate.json
+          QUALIFICATION_JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          if [ ! -s "$QUALIFICATION_AGGREGATE_OUTPUT" ] || ! jq -e . "$QUALIFICATION_AGGREGATE_OUTPUT" > /dev/null 2>&1; then
+            mkdir -p "$(dirname "$QUALIFICATION_AGGREGATE_OUTPUT")"
+            jq -n --arg sha "$QUALIFICATION_EXPECTED_SHA" --argjson attempt "$QUALIFICATION_EXPECTED_RUN_ATTEMPT" --argjson jobs "$QUALIFICATION_JOB_RESULTS" \
+              '{generated_at:(now|todate),git_sha:$sha,run_attempt:$attempt,status:"FAIL",artifacts:[],problems:["aggregate did not produce a valid record"],jobs:$jobs}' \
+              > "$QUALIFICATION_AGGREGATE_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qualification-aggregate
+          path: evidence/qualification-aggregate.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Propagate qualification verdict
+        if: always()
+        run: |
+          test "${{ steps.gate.outputs.incomplete }}" = "false"
+          test "${{ steps.validate.outcome }}" = "success"
+          jq -e '.status == "PASS"' evidence/qualification-aggregate.json > /dev/null
